@@ -919,22 +919,70 @@ pt_await_flag(pid_t pid, int flag, struct ptrace_lwpinfo *lwpinfo,
   return 0;
 }
 
+/* Waits for pid to fork a child that is followed. The fork is reported either
+ * as a stop of the parent (PL_FLAG_FORKED) or as the first stop of the new
+ * child, which can be a plain SIGSTOP without PL_FLAG_CHILD. Some kernels
+ * only deliver the child's stop and never stop the parent, so a stop of any
+ * other tracee is taken to be the child. */
 pid_t
 pt_await_child(pid_t pid) {
   struct ptrace_lwpinfo lwpinfo;
+  int status;
+  int sig;
+  pid_t who;
 
   LOG_PRINTF("[Ptrace] waiting for pid %d to fork\n", pid);
-  if(pt_await_flag(pid, PL_FLAG_FORKED, &lwpinfo, "fork")) {
-    return -1;
-  }
+  for(;;) {
+    if((who = waitpid(-1, &status, 0)) == -1) {
+      if(errno == EINTR) {
+        continue;
+      }
+      return -1;
+    }
 
-  LOG_PRINTF("[Ptrace] pid %d forked pid %d, waiting for it to stop\n", pid,
-             lwpinfo.pl_child_pid);
-  if(waitpid(lwpinfo.pl_child_pid, NULL, 0) == -1) {
-    return -1;
-  }
+    if(!WIFSTOPPED(status)) {
+      if(who == pid) {
+        LOG_PRINTF("[Ptrace] pid %d is gone while waiting for fork\n", pid);
+        errno = ESRCH;
+        return -1;
+      }
+      continue;
+    }
 
-  return lwpinfo.pl_child_pid;
+    memset(&lwpinfo, 0, sizeof(lwpinfo));
+    if(sys_ptrace(PT_LWPINFO, who, (caddr_t)&lwpinfo, sizeof(lwpinfo)) == -1) {
+      return -1;
+    }
+
+    if(who == pid && (lwpinfo.pl_flags & PL_FLAG_FORKED)) {
+      LOG_PRINTF("[Ptrace] pid %d forked pid %d, waiting for it to stop\n", pid,
+                 lwpinfo.pl_child_pid);
+      if(waitpid(lwpinfo.pl_child_pid, NULL, 0) == -1) {
+        return -1;
+      }
+
+      return lwpinfo.pl_child_pid;
+    }
+
+    if(who != pid) {
+      LOG_PRINTF("[Ptrace] pid %d forked pid %d, seen from the child (flags "
+                 "0x%x)\n",
+                 pid, who, lwpinfo.pl_flags);
+
+      return who;
+    }
+
+    sig = WSTOPSIG(status);
+    LOG_PRINTF("[Ptrace] pid %d stopped by signal %d (flags 0x%x) while "
+               "waiting for fork, resuming\n",
+               who, sig, lwpinfo.pl_flags);
+    if(sig == SIGTRAP || sig == SIGSTOP || sig == SIGCONT) {
+      sig = 0;
+    }
+    if(sys_ptrace(PT_CONTINUE, who, (caddr_t)1, sig) == -1) {
+      return -1;
+    }
+  }
 }
 
 int

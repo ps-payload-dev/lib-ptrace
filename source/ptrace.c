@@ -24,8 +24,6 @@ along with this program; see the file COPYING. If not, see
 #include <sys/mman.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
-#include <sys/sysctl.h>
-#include <sys/user.h>
 #include <sys/wait.h>
 
 #ifdef __ORBIS__
@@ -42,8 +40,6 @@ along with this program; see the file COPYING. If not, see
 
 #include "log.h"
 #include "ptrace.h"
-
-#define PT_PROC_TRACED 0x00800
 
 #ifdef __ORBIS__
 
@@ -763,22 +759,6 @@ pt_wait_stopped(pid_t pid, unsigned timeout_ms) {
   return 0;
 }
 
-static int
-pt_traced(pid_t pid) {
-  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-  union {
-    struct kinfo_proc info;
-    unsigned char space[4096];
-  } proc;
-  size_t size = sizeof(proc);
-
-  if(sysctl(mib, 4, &proc, &size, NULL, 0) || size < sizeof(proc.info)) {
-    return -1;
-  }
-
-  return (proc.info.ki_flag & PT_PROC_TRACED) != 0;
-}
-
 int
 pt_attach(pid_t pid) {
   if(sys_ptrace(PT_ATTACH, pid, 0, 0) == -1) {
@@ -793,12 +773,6 @@ pt_attach(pid_t pid) {
       return 0;
     }
     if(!waited || (waited < 0 && errno == EINTR)) {
-      if(!pt_traced(pid) && sys_ptrace(PT_ATTACH, pid, 0, 0) != -1) {
-        LOG_EPRINTF("Trace dropped by the kernel, attached again: pid=%d\n",
-                    pid);
-        kill(pid, SIGSTOP);
-      }
-
       usleep(10000);
       continue;
     }

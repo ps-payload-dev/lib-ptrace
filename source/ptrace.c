@@ -19,6 +19,7 @@ along with this program; see the file COPYING. If not, see
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sys/mman.h>
@@ -759,6 +760,51 @@ pt_wait_stopped(pid_t pid, unsigned timeout_ms) {
   return 0;
 }
 
+#define PT_STEP_TIMEOUT_MS 3000
+#define PT_STOP_TIMEOUT_MS 2000
+
+static pid_t
+pt_wait_timed(pid_t pid, int *status, unsigned timeout_ms) {
+  const unsigned long limit = (unsigned long)timeout_ms * 1000;
+  unsigned long waited = 0, delay = 20;
+
+  for(;;) {
+    pid_t got = pt_wait(pid, status, WNOHANG);
+
+    if(got > 0 || (got < 0 && errno != EINTR)) {
+      return got;
+    }
+    if(waited >= limit) {
+      return 0;
+    }
+
+    usleep(delay);
+    waited += delay;
+
+    if(delay < 10000) {
+      delay *= 2;
+    }
+  }
+}
+
+static int
+pt_stop_again(pid_t pid) {
+  if(kill(pid, SIGSTOP)) {
+    return -1;
+  }
+
+  int sig = pt_wait_stopped(pid, PT_STOP_TIMEOUT_MS);
+
+  if(sig <= 0) {
+    return -1;
+  }
+  if(sig != SIGSTOP) {
+    kill(pid, SIGCONT);
+  }
+
+  return 0;
+}
+
 int
 pt_attach(pid_t pid) {
   if(sys_ptrace(PT_ATTACH, pid, 0, 0) == -1) {
@@ -824,17 +870,33 @@ pt_detach(pid_t pid, int sig) {
 
 int
 pt_step(pid_t pid) {
+  struct ptrace_lwpinfo info = { 0 };
+  int status = 0;
+
+  if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info))) {
+    info.pl_lwpid = 0;
+  }
+
   if(sys_ptrace(PT_STEP, pid, (caddr_t)1, 0)) {
     return -1;
   }
 
-  int status = 0;
+  pid_t waited = pt_wait_timed(pid, &status, PT_STEP_TIMEOUT_MS);
 
-  if(pt_wait(pid, &status, 0) != pid || !PT_STEP_STOPPED(status)) {
-    return -1;
+  if(waited == pid) {
+    return PT_STEP_STOPPED(status) ? 0 : -1;
+  }
+  if(!waited) {
+    pt_stop_again(pid);
+
+    if(info.pl_lwpid > 0) {
+      sys_ptrace(PT_CLEARSTEP, info.pl_lwpid, NULL, 0);
+    }
+
+    errno = ETIMEDOUT;
   }
 
-  return 0;
+  return -1;
 }
 
 int
@@ -1847,20 +1909,122 @@ pt_arguments(struct reg *r, int kernel_abi, va_list ap) {
   r->r_r9 = va_arg(ap, uint64_t);
 }
 
-static long
-pt_run_stepped(pid_t pid, const struct reg *bak_reg, struct reg *jmp_reg) {
-  if(pt_setregs(pid, jmp_reg)) {
+#define PT_STEP_LIMIT 4096
+#define PT_CALL_TIMEOUT_MS 10000
+
+static int
+pt_in_syscall(pid_t pid, const struct reg *r) {
+  static const uint8_t tail[5] = { 0x49, 0x89, 0xca, 0x0f, 0x05 };
+  uint8_t code[12];
+  int32_t number;
+
+  if(kernel_proc_copyout(pid, (unsigned long)r->r_rip - sizeof(code), code,
+                         sizeof(code))
+     && pt_copyout(pid, r->r_rip - sizeof(code), code, sizeof(code))) {
     return -1;
   }
+  if(code[0] != 0x48 || code[1] != 0xc7 || code[2] != 0xc0
+     || memcmp(code + 7, tail, sizeof(tail))) {
+    return 0;
+  }
 
-  while(jmp_reg->r_rsp <= bak_reg->r_rsp) {
-    if(pt_step(pid) || pt_getregs(pid, jmp_reg)) {
-      pt_setregs(pid, bak_reg);
-      return -1;
+  memcpy(&number, code + 3, sizeof(number));
+
+  return (uint64_t)r->r_rax == (uint64_t)(int64_t)number;
+}
+
+static pid_t
+pt_pick_thread(pid_t pid, struct reg *regs) {
+  struct ptrace_lwpinfo info = { 0 };
+  lwpid_t lwps[256];
+
+  if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info))
+     || info.pl_lwpid <= 0) {
+    return -1;
+  }
+  if(pt_getregs(info.pl_lwpid, regs)) {
+    return -1;
+  }
+  if(pt_in_syscall(pid, regs) != 1) {
+    return info.pl_lwpid;
+  }
+
+  int count = sys_ptrace(PT_GETLWPLIST, pid, (caddr_t)lwps,
+                         sizeof(lwps) / sizeof(lwps[0]));
+
+  for(int i = 0; i < count; ++i) {
+    if(lwps[i] != info.pl_lwpid && !pt_getregs(lwps[i], regs)
+       && pt_in_syscall(pid, regs) == 0) {
+      LOG_EPRINTF("Thread %d of %d is inside a system call; using %d\n",
+                  (int)info.pl_lwpid, (int)pid, (int)lwps[i]);
+      return lwps[i];
     }
   }
 
-  if(pt_setregs(pid, bak_reg)) {
+  LOG_EPRINTF("Every thread of %d is inside a system call\n", (int)pid);
+  errno = EAGAIN;
+
+  return -1;
+}
+
+static int
+pt_step_thread(pid_t pid, pid_t tid) {
+  int status = 0;
+
+  if(sys_ptrace(PT_STEP, tid, (caddr_t)1, 0)) {
+    return -1;
+  }
+
+  pid_t waited = pt_wait_timed(pid, &status, PT_STEP_TIMEOUT_MS);
+
+  if(waited == pid) {
+    return WIFSTOPPED(status) ? 0 : -2;
+  }
+  if(waited) {
+    return -2;
+  }
+
+  int stopped = !pt_stop_again(pid);
+
+  sys_ptrace(PT_CLEARSTEP, tid, NULL, 0);
+  errno = ETIMEDOUT;
+
+  return stopped ? -1 : -2;
+}
+
+static long
+pt_run_stepped(pid_t pid, pid_t tid, const struct reg *bak_reg,
+               struct reg *jmp_reg) {
+  int error = 0;
+
+  if(pt_setregs(tid, jmp_reg)) {
+    return -1;
+  }
+
+  for(int steps = 0; jmp_reg->r_rsp <= bak_reg->r_rsp; ++steps) {
+    int stepped = steps < PT_STEP_LIMIT ? pt_step_thread(pid, tid) : -1;
+
+    if(stepped == -2) {
+      LOG_EPRINTF("Lost the stop of %d while stepping thread %d\n", (int)pid,
+                  (int)tid);
+      return -1;
+    }
+    if(steps >= PT_STEP_LIMIT) {
+      errno = ELOOP;
+    }
+    if(stepped || pt_getregs(tid, jmp_reg)) {
+      error = errno ? errno : EIO;
+      break;
+    }
+  }
+
+  sys_ptrace(PT_CLEARSTEP, tid, NULL, 0);
+
+  if(pt_setregs(tid, bak_reg) && !error) {
+    error = errno;
+  }
+  if(error) {
+    errno = error;
     return -1;
   }
 
@@ -1873,11 +2037,12 @@ pt_syscall(pid_t pid, int sysno, ...) {
   struct reg jmp_reg;
   struct reg bak_reg;
   va_list ap;
+  pid_t tid;
 
   if(!addr) {
     return -1;
   }
-  if(pt_getregs(pid, &bak_reg)) {
+  if((tid = pt_pick_thread(pid, &bak_reg)) <= 0) {
     return -1;
   }
 
@@ -1889,7 +2054,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
   pt_arguments(&jmp_reg, 1, ap);
   va_end(ap);
 
-  return pt_run_stepped(pid, &bak_reg, &jmp_reg);
+  return pt_run_stepped(pid, tid, &bak_reg, &jmp_reg);
 }
 
 static long
@@ -1897,8 +2062,9 @@ pt_call_single_step(pid_t pid, intptr_t addr, ...) {
   struct reg jmp_reg;
   struct reg bak_reg;
   va_list ap;
+  pid_t tid;
 
-  if(pt_getregs(pid, &bak_reg)) {
+  if((tid = pt_pick_thread(pid, &bak_reg)) <= 0) {
     return -1;
   }
 
@@ -1909,7 +2075,73 @@ pt_call_single_step(pid_t pid, intptr_t addr, ...) {
   pt_arguments(&jmp_reg, 0, ap);
   va_end(ap);
 
-  return pt_run_stepped(pid, &bak_reg, &jmp_reg);
+  return pt_run_stepped(pid, tid, &bak_reg, &jmp_reg);
+}
+
+static uint64_t
+pt_now_ms(void) {
+  struct timespec now = { 0 };
+
+  clock_gettime(CLOCK_MONOTONIC, &now);
+
+  return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+}
+
+static int
+pt_run_call(pid_t pid, pid_t tid, intptr_t tramp, struct reg *cur) {
+  const uint64_t started = pt_now_ms();
+  int sig = SIGCONT;
+
+  for(int stops = 0; stops < 64; ++stops) {
+    if(sys_ptrace(PT_CONTINUE, pid, (caddr_t)1, sig)) {
+      return -1;
+    }
+
+    const uint64_t spent = pt_now_ms() - started;
+    int status = 0;
+    pid_t waited = spent < PT_CALL_TIMEOUT_MS
+                       ? pt_wait_timed(pid, &status,
+                                       (unsigned)(PT_CALL_TIMEOUT_MS - spent))
+                       : 0;
+
+    if(!waited) {
+      LOG_EPUTS("Remote call incomplete; requesting stop before "
+                "restoring the registers");
+      errno = ETIMEDOUT;
+      return pt_stop_again(pid) ? -2 : -1;
+    }
+    if(waited != pid || !WIFSTOPPED(status)) {
+      errno = ESRCH;
+      return -2;
+    }
+
+    struct ptrace_lwpinfo event = { 0 };
+    const int stopped = WSTOPSIG(status);
+
+    if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&event, sizeof(event))
+       || pt_getregs(tid, cur)) {
+      return -1;
+    }
+    if(event.pl_lwpid == tid
+       && (cur->r_rip == tramp + 1 || cur->r_rip == tramp)) {
+      return 0;
+    }
+    if(event.pl_lwpid == tid && stopped != SIGSTOP && stopped != SIGCONT) {
+      LOG_EPRINTF("Call did not return: pid=%d thread=%d signal=%d "
+                  "RIP=%#lx\n",
+                  (int)pid, (int)tid, stopped, (unsigned long)cur->r_rip);
+      errno = EFAULT;
+      return -1;
+    }
+
+    sig = (stopped == SIGSTOP || stopped == SIGCONT || stopped == SIGTRAP)
+              ? 0
+              : stopped;
+  }
+
+  errno = EINTR;
+
+  return -1;
 }
 
 int
@@ -1918,20 +2150,21 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
   struct reg bak, cur;
   intptr_t tramp = 0;
   uint8_t int3 = 0xCC;
-  int stopped, error;
-
-  if(pt_getregs(pid, &bak)) {
-    return -1;
-  }
+  int error = 0;
+  pid_t tid;
 
   tramp = pt_mmap(pid, 0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
   if(tramp <= 0) {
-    goto fail;
+    return -1;
   }
-  if(pt_copyin(pid, &int3, tramp, 1)) {
-    goto fail;
+  if(pt_copyin(pid, &int3, tramp, 1)
+     || (tid = pt_pick_thread(pid, &bak)) <= 0) {
+    error = errno;
+    pt_munmap(pid, tramp, 0x1000);
+    errno = error;
+    return -1;
   }
 
   cur = bak;
@@ -1946,43 +2179,33 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
 
   cur.r_rsp = ((bak.r_rsp - 128) & ~(register_t)15) - 8;
 
-  if(pt_copyin(pid, &tramp, cur.r_rsp, sizeof(tramp))) {
-    goto fail;
-  }
-  if(pt_setregs(pid, &cur)) {
-    goto fail;
-  }
-  if(pt_continue(pid, SIGCONT)) {
-    goto fail;
-  }
-
-  stopped = pt_wait_stopped(pid, 10000);
-
-  if(!stopped) {
-    LOG_EPUTS("Remote call incomplete; requesting stop before "
-              "restoring the registers");
-    kill(pid, SIGSTOP);
-
-    if(!pt_wait_stopped(pid, 2000)) {
-      errno = ETIMEDOUT;
-      return -1;
-    }
-
-    errno = ETIMEDOUT;
-    goto fail;
-  }
-  if(stopped < 0 || pt_getregs(pid, &cur)) {
-    goto fail;
+  if(pt_copyin(pid, &tramp, cur.r_rsp, sizeof(tramp))
+     || pt_setregs(tid, &cur)) {
+    error = errno;
+    pt_setregs(tid, &bak);
+    pt_munmap(pid, tramp, 0x1000);
+    errno = error;
+    return -1;
   }
 
-  if(result) {
+  int ran = pt_run_call(pid, tid, tramp, &cur);
+
+  if(ran == -2) {
+    LOG_EPRINTF("Remote call on %d: the process exited or could not be "
+                "stopped again\n",
+                (int)pid);
+    return -1;
+  }
+  if(!ran && result) {
     *result = cur.r_rax;
   }
-
-  error = 0;
-  if(pt_setregs(pid, &bak)) {
+  if(ran) {
     error = errno;
   }
+  if(pt_setregs(tid, &bak) && !error) {
+    error = errno;
+  }
+
   pt_munmap(pid, tramp, 0x1000);
 
   if(error) {
@@ -1991,18 +2214,6 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
   }
 
   return 0;
-
-fail:
-  error = errno;
-
-  if(tramp > 0) {
-    pt_munmap(pid, tramp, 0x1000);
-  }
-
-  pt_setregs(pid, &bak);
-  errno = error;
-
-  return -1;
 }
 
 int

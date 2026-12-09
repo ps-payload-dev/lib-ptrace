@@ -625,6 +625,7 @@ patch_ps4_ptrace_core(unsigned int fw) {
     case 0x13520000:
     case 0x14000000:
     case 0x14020000:
+    case 0x14040000:
       return patch_ps4_nop_site("48b8361000007e020000"
                                 "????????????????????????",
                                 "0f8419020000", "909090909090", "4c8b", 6,

@@ -97,7 +97,7 @@ differences internally.
 | `pt_resolve` | Find an exported libkernel function by name or NID; returns `0` if not found |
 | `pt_call` | Call a function on the stopped thread with up to six integer arguments and read `rax` |
 | `pt_pipe`, `pt_errno`, `pt_sceKernelGetProcParam` | Helpers that call into the target's libkernel |
-| `patch_ps4_ptrace` | PS4 only: patch the kernel's ptrace checks (firmware 3.50 to 14.02) so payloads can attach to other processes |
+| `patch_ps4_ptrace` | PS4 only: patch the kernel's ptrace checks (firmware 3.50 to 14.04) so payloads can attach to other processes |
 
 Example: resolve `getpid` and call it in the target process:
 

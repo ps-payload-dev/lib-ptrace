@@ -279,6 +279,7 @@ ps4_acmgr_call_bytes(unsigned int fw) {
     case 0x14000000:
       return (const unsigned char *)"\x57\xc9\x06\x00";
     case 0x14020000:
+    case 0x14040000:
       return (const unsigned char *)"\xc7\xc9\x06\x00";
     default:
       return 0;

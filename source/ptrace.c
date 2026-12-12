@@ -2162,6 +2162,7 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
     return -1;
   }
   if(pt_copyin(pid, &int3, tramp, 1)
+     || kernel_mprotect(pid, tramp, 0x1000, PROT_READ | PROT_EXEC)
      || (tid = pt_pick_thread(pid, &bak)) <= 0) {
     error = errno;
     pt_munmap(pid, tramp, 0x1000);

@@ -148,7 +148,7 @@ allow us to discuss the solution properly before you commit time and effort.
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
-[sdk]: https://github.com/ps-payload-dev/sdk
+[sdk]: https://github.com/ps-payload-dev/sdk-nxg
 [ps4-upstream]: https://github.com/ps4-payload-dev/elfldr
 [ps5-upstream]: https://github.com/ps5-payload-dev/elfldr
 [issues]: https://github.com/ps-payload-dev/lib-ptrace/issues/new

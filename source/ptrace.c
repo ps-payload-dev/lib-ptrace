@@ -280,6 +280,7 @@ ps4_acmgr_call_bytes(unsigned int fw) {
       return (const unsigned char *)"\x57\xc9\x06\x00";
     case 0x14020000:
     case 0x14040000:
+    case 0x14050000:
       return (const unsigned char *)"\xc7\xc9\x06\x00";
     default:
       return 0;
@@ -626,6 +627,7 @@ patch_ps4_ptrace_core(unsigned int fw) {
     case 0x14000000:
     case 0x14020000:
     case 0x14040000:
+    case 0x14050000:
       return patch_ps4_nop_site("48b8361000007e020000"
                                 "????????????????????????",
                                 "0f8419020000", "909090909090", "4c8b", 6,

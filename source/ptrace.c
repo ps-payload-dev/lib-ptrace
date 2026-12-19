@@ -1996,16 +1996,22 @@ pt_step_thread(pid_t pid, pid_t tid) {
   return stopped ? -1 : -2;
 }
 
+static void
+pt_below_red_zone(struct reg *r) {
+  r->r_rsp = ((r->r_rsp - 128) & ~(register_t)15) - 8;
+}
+
 static long
 pt_run_stepped(pid_t pid, pid_t tid, const struct reg *bak_reg,
                struct reg *jmp_reg) {
+  const register_t base = jmp_reg->r_rsp;
   int error = 0;
 
   if(pt_setregs(tid, jmp_reg)) {
     return -1;
   }
 
-  for(int steps = 0; jmp_reg->r_rsp <= bak_reg->r_rsp; ++steps) {
+  for(int steps = 0; jmp_reg->r_rsp <= base; ++steps) {
     int stepped = steps < PT_STEP_LIMIT ? pt_step_thread(pid, tid) : -1;
 
     if(stepped == -2) {
@@ -2051,6 +2057,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
   }
 
   memcpy(&jmp_reg, &bak_reg, sizeof(jmp_reg));
+  pt_below_red_zone(&jmp_reg);
   jmp_reg.r_rip = addr + 0xa;
   jmp_reg.r_rax = sysno;
 
@@ -2073,6 +2080,7 @@ pt_call_single_step(pid_t pid, intptr_t addr, ...) {
   }
 
   memcpy(&jmp_reg, &bak_reg, sizeof(jmp_reg));
+  pt_below_red_zone(&jmp_reg);
   jmp_reg.r_rip = addr;
 
   va_start(ap, addr);
@@ -2182,7 +2190,7 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
   cur.r_r8 = args[4];
   cur.r_r9 = args[5];
 
-  cur.r_rsp = ((bak.r_rsp - 128) & ~(register_t)15) - 8;
+  pt_below_red_zone(&cur);
 
   if(pt_copyin(pid, &tramp, cur.r_rsp, sizeof(tramp))
      || pt_setregs(tid, &cur)) {

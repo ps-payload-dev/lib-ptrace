@@ -1958,7 +1958,7 @@ pt_pick_thread(pid_t pid, struct reg *regs) {
 
   for(int i = 0; i < count; ++i) {
     if(lwps[i] != info.pl_lwpid && !pt_getregs(lwps[i], regs)
-       && pt_in_syscall(pid, regs) == 0) {
+       && pt_in_syscall(pid, regs) != 1) {
       LOG_EPRINTF("Thread %d of %d is inside a system call; using %d\n",
                   (int)info.pl_lwpid, (int)pid, (int)lwps[i]);
       return lwps[i];

@@ -700,6 +700,38 @@ sys_ptrace(int request, pid_t pid, caddr_t addr, int data) {
 
 static pthread_mutex_t sys_ptrace_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static pthread_mutex_t caller_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static struct {
+  pid_t pid;
+  pthread_t thread;
+  pt_caller_t call;
+  void *context;
+} caller;
+
+static int
+pt_uses_caller(pid_t pid) {
+  return __atomic_load_n(&caller.call, __ATOMIC_ACQUIRE) && caller.pid == pid
+         && pthread_equal(caller.thread, pthread_self());
+}
+
+void
+pt_set_caller(pid_t pid, pt_caller_t call, void *context) {
+  if(!call) {
+    if(pt_uses_caller(pid)) {
+      __atomic_store_n(&caller.call, NULL, __ATOMIC_RELEASE);
+      pthread_mutex_unlock(&caller_lock);
+    }
+    return;
+  }
+
+  pthread_mutex_lock(&caller_lock);
+  caller.pid = pid;
+  caller.thread = pthread_self();
+  caller.context = context;
+  __atomic_store_n(&caller.call, call, __ATOMIC_RELEASE);
+}
+
 static int
 sys_ptrace(int request, pid_t pid, caddr_t addr, int data) {
   pid_t mypid = getpid();
@@ -811,6 +843,12 @@ pt_stop_again(pid_t pid) {
 
 int
 pt_attach(pid_t pid) {
+#ifdef __PROSPERO__
+  if(pt_uses_caller(pid)) {
+    return 0;
+  }
+#endif
+
   if(sys_ptrace(PT_ATTACH, pid, 0, 0) == -1) {
     return -1;
   }
@@ -846,6 +884,12 @@ pt_attach(pid_t pid) {
 
 int
 pt_detach(pid_t pid, int sig) {
+#ifdef __PROSPERO__
+  if(pt_uses_caller(pid)) {
+    return 0;
+  }
+#endif
+
   if(sys_ptrace(PT_DETACH, pid, PT_DETACH_ADDR, sig) != -1) {
     return 0;
   }
@@ -1174,8 +1218,58 @@ pt_setregs(pid_t pid, const struct reg *r) {
 #endif
 }
 
+#ifdef __PROSPERO__
+
+static long
+pt_caller_run(intptr_t function, const uint64_t args[6]) {
+  intptr_t result = -1;
+
+  if(!function || caller.call(caller.context, function, args, &result)) {
+    errno = EIO;
+    return -1;
+  }
+
+  return result;
+}
+
+static long
+pt_caller_syscall(pid_t pid, int sysno, const uint64_t args[6]) {
+  static const struct {
+    int sysno;
+    const char *name;
+  } calls[] = { { SYS_mmap, "mmap" },         { SYS_munmap, "munmap" },
+                { SYS_mprotect, "mprotect" }, { SYS_msync, "msync" },
+                { SYS_socket, "socket" },     { SYS_setsockopt, "setsockopt" },
+                { SYS_close, "close" } };
+
+  for(size_t i = 0; i < sizeof(calls) / sizeof(*calls); ++i) {
+    if(calls[i].sysno == sysno) {
+      long result = pt_caller_run(pt_resolve(pid, calls[i].name), args);
+
+      return sysno == SYS_mmap ? result : (int)result;
+    }
+  }
+
+  errno = ENOSYS;
+
+  return -1;
+}
+
+#endif
+
 static int
 pt_io(pid_t pid, int op, intptr_t addr, void *buf, size_t len) {
+#ifdef __PROSPERO__
+  if(pt_uses_caller(pid)) {
+    if(op == PIOD_WRITE_D ? kernel_proc_copyin(pid, buf, addr, len)
+                          : kernel_proc_copyout(pid, addr, buf, len)) {
+      errno = EFAULT;
+      return -1;
+    }
+    return 0;
+  }
+#endif
+
   struct ptrace_io_desc iod = {
     .piod_op = op, .piod_offs = (void *)addr, .piod_addr = buf, .piod_len = len
   };
@@ -1231,11 +1325,27 @@ pt_write_memory(pid_t pid, const void *buf, intptr_t addr, size_t len) {
 
 int
 pt_getint(pid_t pid, intptr_t addr) {
+#ifdef __PROSPERO__
+  if(pt_uses_caller(pid)) {
+    int val = -1;
+
+    pt_copyout(pid, addr, &val, sizeof(val));
+
+    return val;
+  }
+#endif
+
   return sys_ptrace(PT_READ_D, pid, (caddr_t)addr, 0);
 }
 
 int
 pt_setint(pid_t pid, intptr_t addr, int val) {
+#ifdef __PROSPERO__
+  if(pt_uses_caller(pid)) {
+    return pt_copyin(pid, &val, addr, sizeof(val));
+  }
+#endif
+
   return sys_ptrace(PT_WRITE_D, pid, (caddr_t)addr, val);
 }
 
@@ -1913,6 +2023,13 @@ pt_arguments(struct reg *r, int kernel_abi, va_list ap) {
   r->r_r9 = va_arg(ap, uint64_t);
 }
 
+static void
+pt_caller_arguments(uint64_t args[6], va_list ap) {
+  for(int i = 0; i < 6; ++i) {
+    args[i] = va_arg(ap, uint64_t);
+  }
+}
+
 #define PT_STEP_LIMIT 4096
 #define PT_CALL_TIMEOUT_MS 10000
 
@@ -2052,6 +2169,15 @@ pt_syscall(pid_t pid, int sysno, ...) {
   if(!addr) {
     return -1;
   }
+  if(pt_uses_caller(pid)) {
+    uint64_t args[6];
+
+    va_start(ap, sysno);
+    pt_caller_arguments(args, ap);
+    va_end(ap);
+
+    return pt_caller_syscall(pid, sysno, args);
+  }
   if((tid = pt_pick_thread(pid, &bak_reg)) <= 0) {
     return -1;
   }
@@ -2075,6 +2201,15 @@ pt_call_single_step(pid_t pid, intptr_t addr, ...) {
   va_list ap;
   pid_t tid;
 
+  if(pt_uses_caller(pid)) {
+    uint64_t args[6];
+
+    va_start(ap, addr);
+    pt_caller_arguments(args, ap);
+    va_end(ap);
+
+    return pt_caller_run(addr, args);
+  }
   if((tid = pt_pick_thread(pid, &bak_reg)) <= 0) {
     return -1;
   }
@@ -2164,6 +2299,10 @@ pt_call(pid_t pid, intptr_t function, const uint64_t args[6],
   uint8_t int3 = 0xCC;
   int error = 0;
   pid_t tid;
+
+  if(pt_uses_caller(pid)) {
+    return caller.call(caller.context, function, args, result);
+  }
 
   tramp = pt_mmap(pid, 0, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC,
                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

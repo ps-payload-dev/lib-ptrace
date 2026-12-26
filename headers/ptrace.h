@@ -30,6 +30,20 @@ extern "C" {
 int patch_ps4_ptrace(void);
 #endif
 
+#ifdef __PROSPERO__
+/* Runs function(args) inside the target and stores what it returned. Returns
+ * 0 when the call is done. */
+typedef int (*pt_caller_t)(void *context, intptr_t function,
+                           const uint64_t args[6], intptr_t *result);
+
+/* For a target that must not be stopped: until it is called again with a null
+ * caller, this thread's pt_call, pt_syscall and memory access to pid go
+ * through caller and the kernel instead of ptrace. Attaching and detaching do
+ * nothing meanwhile. Only the system calls a loader needs are available. Not
+ * for registers, signals or stepping. */
+void pt_set_caller(pid_t pid, pt_caller_t caller, void *context);
+#endif
+
 int pt_attach(pid_t pid);
 int pt_detach(pid_t pid, int sig);
 int pt_step(pid_t pid);

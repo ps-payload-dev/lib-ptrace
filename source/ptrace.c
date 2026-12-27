@@ -2124,7 +2124,8 @@ pt_run_stepped(pid_t pid, pid_t tid, const struct reg *bak_reg,
   const register_t base = jmp_reg->r_rsp;
   int error = 0;
 
-  if(pt_setregs(tid, jmp_reg)) {
+  if(pt_copyin(pid, &bak_reg->r_rip, base, sizeof(bak_reg->r_rip))
+     || pt_setregs(tid, jmp_reg)) {
     return -1;
   }
 

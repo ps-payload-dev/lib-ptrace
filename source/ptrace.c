@@ -841,6 +841,56 @@ pt_stop_again(pid_t pid) {
   return 0;
 }
 
+#ifdef __ORBIS__
+
+static void
+pt_undo_attach(pid_t pid) {
+  for(int poll = 0; poll < 100; ++poll) {
+    if(sys_ptrace(PT_DETACH, pid, PT_DETACH_ADDR, 0) != -1) {
+      LOG_PRINTF("Let go of suspended pid=%d\n", pid);
+      return;
+    }
+    if(errno != EBUSY) {
+      break;
+    }
+
+    usleep(10000);
+  }
+
+  if(errno == EBUSY && !pt_stop_again(pid) && !pt_detach(pid, 0)) {
+    LOG_PRINTF("Let go of resumed pid=%d\n", pid);
+    return;
+  }
+
+  LOG_EPRINTF("Could not let go of pid=%d errno=%d\n", pid, errno);
+}
+
+static int
+pt_request_attach(pid_t pid) {
+  static pthread_mutex_t attach_lock = PTHREAD_MUTEX_INITIALIZER;
+  struct ptrace_lwpinfo info;
+
+  pthread_mutex_lock(&attach_lock);
+
+  int untraced
+      = sys_ptrace(PT_LWPINFO, pid, (caddr_t)&info, sizeof(info)) == -1
+        && errno == EPERM;
+  int ret = sys_ptrace(PT_ATTACH, pid, 0, 0);
+  int error = errno;
+
+  pthread_mutex_unlock(&attach_lock);
+
+  if(ret == -1 && error == EALREADY && untraced) {
+    pt_undo_attach(pid);
+  }
+
+  errno = error;
+
+  return ret;
+}
+
+#endif
+
 int
 pt_attach(pid_t pid) {
 #ifdef __PROSPERO__
@@ -849,7 +899,11 @@ pt_attach(pid_t pid) {
   }
 #endif
 
+#ifdef __ORBIS__
+  if(pt_request_attach(pid) == -1) {
+#else
   if(sys_ptrace(PT_ATTACH, pid, 0, 0) == -1) {
+#endif
     return -1;
   }
 

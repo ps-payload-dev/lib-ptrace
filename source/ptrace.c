@@ -1569,6 +1569,27 @@ pt_dlsym(pid_t pid, const char *symbol) {
   return pt_dlfind(pid, symbol, kernel_dynlib_dlsym);
 }
 
+static int
+pt_in_syscall(pid_t pid, const struct reg *r) {
+  static const uint8_t tail[5] = { 0x49, 0x89, 0xca, 0x0f, 0x05 };
+  uint8_t code[12];
+  int32_t number;
+
+  if(kernel_proc_copyout(pid, (unsigned long)r->r_rip - sizeof(code), code,
+                         sizeof(code))
+     && pt_copyout(pid, r->r_rip - sizeof(code), code, sizeof(code))) {
+    return -1;
+  }
+  if(code[0] != 0x48 || code[1] != 0xc7 || code[2] != 0xc0
+     || memcmp(code + 7, tail, sizeof(tail))) {
+    return 0;
+  }
+
+  memcpy(&number, code + 3, sizeof(number));
+
+  return (uint64_t)r->r_rax == (uint64_t)(int64_t)number;
+}
+
 #ifdef __ORBIS__
 
 static int
@@ -1630,40 +1651,64 @@ pt_syscall_address(pid_t pid, unsigned number) {
   return 0;
 }
 
+static int
+pt_passed_on(int sig) {
+  return sig == SIGSTOP || sig == SIGTRAP || sig == SIGSYS ? 0 : sig;
+}
+
+static int
+pt_leave_syscall(pid_t pid, struct ptrace_lwpinfo *info, struct reg *regs) {
+  for(int attempt = 0; attempt < 50; ++attempt) {
+    if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)info, sizeof(*info))
+       || info->pl_lwpid <= 0 || pt_getregs(info->pl_lwpid, regs)) {
+      LOG_PERROR("syscall: cannot read the stopped LWP");
+      return -1;
+    }
+    if(pt_in_syscall(pid, regs) != 1) {
+      if(attempt) {
+        LOG_PRINTF("LWP=%d of pid=%d left its system call after %d tries\n",
+                   (int)info->pl_lwpid, (int)pid, attempt);
+      }
+      return 0;
+    }
+    if(pt_continue(pid, 0)) {
+      return -1;
+    }
+
+    usleep(5000);
+
+    if(pt_stop_again(pid)) {
+      LOG_PERROR("syscall: stop again");
+      return -1;
+    }
+  }
+
+  LOG_EPRINTF("LWP=%d of pid=%d stays inside a system call; using it anyway\n",
+              (int)info->pl_lwpid, (int)pid);
+
+  return 0;
+}
+
 long
 pt_syscall(pid_t pid, int sysno, ...) {
-#ifdef __ORBIS__
-  const pid_t tid = pid;
-#else
   struct ptrace_lwpinfo origin = { 0 };
-  pid_t tid;
-#endif
   struct reg sysc_reg;
   struct reg bak_reg;
   va_list ap;
 
-#ifndef __ORBIS__
-  if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&origin, sizeof(origin))
-     || origin.pl_lwpid <= 0) {
+  if(pt_leave_syscall(pid, &origin, &bak_reg)) {
     return -1;
   }
-  tid = origin.pl_lwpid;
-#endif
 
+  pid_t tid = origin.pl_lwpid;
   intptr_t syscall_ip = pt_syscall_address(pid, sysno);
-#ifdef __ORBIS__
+
   if(!syscall_ip && pid != getpid()) {
     syscall_ip = pt_syscall_address(getpid(), sysno);
   }
-#endif
 
   if(!syscall_ip) {
     LOG_PERROR("resolve syscall stub");
-    return -1;
-  }
-
-  if(pt_getregs(tid, &bak_reg)) {
-    LOG_PERROR("syscall: PT_GETREGS before execution");
     return -1;
   }
 
@@ -1685,10 +1730,11 @@ pt_syscall(pid_t pid, int sysno, ...) {
     return -1;
   }
 
-  int failed = -1;
+  int failed = -1, foreign = 0, deliver = 0;
 
   for(int attempt = 0; attempt < 16; ++attempt) {
-    if(sys_ptrace(PT_STEP, tid, (caddr_t)1, 0)) {
+    if(foreign ? pt_continue(pid, deliver)
+               : sys_ptrace(PT_STEP, tid, (caddr_t)1, 0)) {
       break;
     }
 
@@ -1699,21 +1745,24 @@ pt_syscall(pid_t pid, int sysno, ...) {
       break;
     }
 
-#ifdef __ORBIS__
-    const int event_lwpid = (int)tid;
-    if(pt_getregs(tid, &sysc_reg)) {
-      break;
-    }
-#else
     struct ptrace_lwpinfo event = { 0 };
     if(sys_ptrace(PT_LWPINFO, pid, (caddr_t)&event, sizeof(event))
        || pt_getregs(tid, &sysc_reg)) {
       break;
     }
-    const int event_lwpid = (int)event.pl_lwpid;
-#endif
 
     int sig = WSTOPSIG(status);
+
+    foreign = event.pl_lwpid != tid;
+    deliver = pt_passed_on(sig);
+
+    if(foreign) {
+      LOG_PRINTF("syscall=%d: LWP=%d stopped with signal %d while LWP=%d "
+                 "ran it; continuing\n",
+                 sysno, (int)event.pl_lwpid, sig, (int)tid);
+      errno = EAGAIN;
+      continue;
+    }
 
     if((sig == SIGTRAP || sig == SIGSTOP)
        && (uint64_t)sysc_reg.r_rip == (uint64_t)syscall_ip + 2) {
@@ -1723,7 +1772,7 @@ pt_syscall(pid_t pid, int sysno, ...) {
 
     LOG_EPRINTF("syscall=%d stop=%#x event LWP=%d original=%d "
                 "RIP=%#lx expected=%#lx\n",
-                sysno, status, event_lwpid, (int)tid,
+                sysno, status, (int)event.pl_lwpid, (int)tid,
                 (unsigned long)sysc_reg.r_rip,
                 (unsigned long)((uint64_t)syscall_ip + 2));
 
@@ -1871,6 +1920,20 @@ pt_call_on(pid_t pid, intptr_t function, intptr_t scratch, size_t scratch_size,
       break;
     }
 
+    const int sig = WSTOPSIG(status);
+
+    if(event.pl_lwpid != tid) {
+      LOG_PRINTF("Call: LWP=%d stopped with signal %d while LWP=%d ran it; "
+                 "continuing\n",
+                 (int)event.pl_lwpid, sig, (int)tid);
+
+      if(pt_continue(pid, pt_passed_on(sig))) {
+        break;
+      }
+
+      stopped = 0;
+      continue;
+    }
     if((uint64_t)call.r_rip == (uint64_t)scratch + 1) {
       if(result) {
         *result = call.r_rax;
@@ -1878,7 +1941,7 @@ pt_call_on(pid_t pid, intptr_t function, intptr_t scratch, size_t scratch_size,
       failed = 0;
       break;
     }
-    if(WSTOPSIG(status) == SIGSTOP) {
+    if(sig == SIGSTOP) {
 
       if(pt_continue(pid, 0)) {
         break;
@@ -1890,7 +1953,7 @@ pt_call_on(pid_t pid, intptr_t function, intptr_t scratch, size_t scratch_size,
 
     LOG_EPRINTF("Call did not return: pid=%d signal=%d RIP=%#lx "
                 "RSP=%#lx return=%#lx\n",
-                pid, WSTOPSIG(status), (unsigned long)call.r_rip,
+                pid, sig, (unsigned long)call.r_rip,
                 (unsigned long)call.r_rsp, (unsigned long)(scratch + 1));
     break;
   }
@@ -2086,27 +2149,6 @@ pt_caller_arguments(uint64_t args[6], va_list ap) {
 
 #define PT_STEP_LIMIT 4096
 #define PT_CALL_TIMEOUT_MS 10000
-
-static int
-pt_in_syscall(pid_t pid, const struct reg *r) {
-  static const uint8_t tail[5] = { 0x49, 0x89, 0xca, 0x0f, 0x05 };
-  uint8_t code[12];
-  int32_t number;
-
-  if(kernel_proc_copyout(pid, (unsigned long)r->r_rip - sizeof(code), code,
-                         sizeof(code))
-     && pt_copyout(pid, r->r_rip - sizeof(code), code, sizeof(code))) {
-    return -1;
-  }
-  if(code[0] != 0x48 || code[1] != 0xc7 || code[2] != 0xc0
-     || memcmp(code + 7, tail, sizeof(tail))) {
-    return 0;
-  }
-
-  memcpy(&number, code + 3, sizeof(number));
-
-  return (uint64_t)r->r_rax == (uint64_t)(int64_t)number;
-}
 
 static pid_t
 pt_pick_thread(pid_t pid, struct reg *regs) {
